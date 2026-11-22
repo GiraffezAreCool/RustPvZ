@@ -6,15 +6,19 @@ Why am i doing this you may ask? cause i'd be fun idk.
 NO GEN AI well i think i cant check all the code snippits i use for ai.
 
 uhhh yea
+
+
+i should really orginise my code in proper files
 */
 
 mod renderer;
 use renderer::Engine;
 use winit;
 use winit::application::ApplicationHandler;
-#[derive(Default)]
+
 struct App {
     engine: Option<Engine>,
+    instant: std::time::Instant,
 }
 
 impl ApplicationHandler for App {
@@ -30,7 +34,7 @@ impl ApplicationHandler for App {
     ) {
         //println!("{:?}", event);
         if let Some(engine) = self.engine.as_mut() {
-            engine.window_event(event_loop, window_id, event);
+            engine.window_event(event_loop, window_id, event, self.instant);
         }
     }
 
@@ -42,7 +46,10 @@ impl ApplicationHandler for App {
 }
 
 fn main() {
-    let mut app = App::default();
+    let mut app = App {
+        engine: None,
+        instant: std::time::Instant::now(),
+    };
 
     let event_loop = winit::event_loop::EventLoop::new().unwrap();
     event_loop.run_app(&mut app).unwrap();

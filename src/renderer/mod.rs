@@ -2,8 +2,11 @@
 in what order am i supposed to destroy stuff??????
 */
 mod shaders;
+use crate::renderer::shaders::Camera;
+use crate::renderer::shaders::DescriptorSets;
 use crate::renderer::shaders::IndexBuffer;
 use crate::renderer::shaders::Shader;
+use crate::renderer::shaders::UniformBufferObject;
 use crate::renderer::shaders::Vertex;
 use crate::renderer::shaders::VertexBuffer;
 use anyhow::Ok;
@@ -13,8 +16,12 @@ use ash::Entry;
 use ash::khr;
 use ash::sec;
 use ash::vk;
+use ash::vk::Buffer;
 use ash::vk::PipelineLayout;
+use cgmath::Matrix4;
+use chrono;
 use std::collections::HashMap;
+use std::f32::consts::PI;
 use std::ffi;
 use std::io;
 use winit::event::WindowEvent;
@@ -306,6 +313,7 @@ impl Engine {
         event_loop: &ActiveEventLoop,
         window_id: WindowId,
         event: WindowEvent,
+        instant: std::time::Instant,
     ) {
         match event {
             WindowEvent::CloseRequested => {
@@ -318,7 +326,11 @@ impl Engine {
             WindowEvent::RedrawRequested => {
                 self.renderer
                     .graphics_pipeline
-                    .render(&self.renderer.logical_device, &self.windows[&window_id])
+                    .render(
+                        &self.renderer.logical_device,
+                        &self.windows[&window_id],
+                        instant.elapsed().as_secs_f32(),
+                    )
                     .unwrap();
             }
             WindowEvent::Resized(_) => {
@@ -591,6 +603,10 @@ struct RendererPipeline {
     frame_index: usize,
     vertex_buffer: VertexBuffer,
     index_buffer: IndexBuffer,
+    uniform_buffers: Vec<shaders::Buffer>,
+    descriptor_pool: vk::DescriptorPool,
+    descriptor_sets: DescriptorSets,
+    camera: Camera,
 }
 
 impl RendererPipeline {
@@ -621,10 +637,25 @@ impl RendererPipeline {
             vk::ShaderStageFlags::default(),
         )?;
 
+        let descriptor_layout = unsafe {
+            logical_device.handle.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&[
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(0)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::VERTEX),
+                ]),
+                None,
+            )?
+        };
+        let set_layouts = vec![descriptor_layout; 1];
+
         let pipeline_layout = unsafe {
-            logical_device
-                .handle
-                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)?
+            logical_device.handle.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts),
+                None,
+            )?
         };
 
         let pipeline = Self::create_graphics_pipeline(
@@ -682,6 +713,49 @@ impl RendererPipeline {
                 });
             }
         }
+
+        let uniform_buffer_size = std::mem::size_of::<UniformBufferObject>();
+
+        let mut uniform_buffers = vec![];
+        println!("Making UniformBuffer");
+        for _ in 0..swapchain.image_count {
+            uniform_buffers.push(shaders::Buffer::new(
+                logical_device,
+                instance,
+                physical_device,
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+                uniform_buffer_size as u64,
+            )?);
+        }
+
+        let descriptor_pool = unsafe {
+            logical_device.handle.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(swapchain.image_count)
+                    .pool_sizes(&[vk::DescriptorPoolSize::default()
+                        .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                        .descriptor_count(swapchain.image_count)]),
+                None,
+            )?
+        };
+
+        let descriptor_sets = shaders::DescriptorSets::new(
+            &logical_device,
+            descriptor_pool,
+            descriptor_layout,
+            swapchain.image_count as usize,
+            &uniform_buffers,
+        )?;
+
+        unsafe {
+            logical_device
+                .handle
+                .destroy_descriptor_set_layout(descriptor_layout, None)
+        };
+        println!("Destroyed descriptor layout");
+
+        let camera = Camera::new(-1.0, 1.0, -1.0, 1.0, 100.0, 0.1)?;
+
         Ok(Self {
             pipeline_layout,
             pipeline,
@@ -691,6 +765,10 @@ impl RendererPipeline {
             frame_index: 0,
             vertex_buffer,
             index_buffer,
+            uniform_buffers,
+            descriptor_pool,
+            descriptor_sets,
+            camera,
         })
     }
 
@@ -699,11 +777,24 @@ impl RendererPipeline {
         self.frame_index = (self.frame_index + 1) % self.swapchain.image_count as usize
     }
 
-    fn render(&mut self, logical_device: &LogicalDevice, window: &RendererWindow) -> Result<()> {
+    fn render(
+        &mut self,
+        logical_device: &LogicalDevice,
+        window: &RendererWindow,
+        elapsed_time: f32,
+    ) -> Result<()> {
         //println!("Rendering...");
         //println!("{}", self.frame_index);
         self.increment_frame_index();
         let frame = &self.frames[self.frame_index];
+        self.camera.orthographic(
+            -(self.swapchain.extent.width as f32) / (self.swapchain.extent.height as f32),
+            (self.swapchain.extent.width as f32) / (self.swapchain.extent.height as f32),
+            -1.0,
+            1.0,
+            0.1,
+            100.0,
+        );
 
         unsafe {
             logical_device
@@ -725,6 +816,8 @@ impl RendererPipeline {
             if is_suboptimal {
                 self.swapchain.resize(logical_device, window).unwrap();
             }
+
+            self.update_uniform_buffer(&logical_device, self.frame_index, elapsed_time);
 
             logical_device
                 .handle
@@ -781,6 +874,14 @@ impl RendererPipeline {
                 frame.command_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
                 self.pipeline,
+            );
+            logical_device.handle.cmd_bind_descriptor_sets(
+                frame.command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline_layout,
+                0,
+                &[self.descriptor_sets.handle[self.frame_index]],
+                &[],
             );
 
             let subresource_range = vk::ImageSubresourceRange::default()
@@ -886,6 +987,45 @@ impl RendererPipeline {
 
         Ok(())
     }
+    fn update_uniform_buffer(
+        &self,
+        logical_device: &LogicalDevice,
+        frame_index: usize,
+        elapsed_time: f32,
+    ) {
+        let uniform_buffer_objects = [UniformBufferObject {
+            model: Matrix4::new(
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
+            ),
+            view: self.camera.transform,
+            proj: self.camera.projection,
+        }];
+
+        let buffer_size =
+            (std::mem::size_of::<UniformBufferObject>() * uniform_buffer_objects.len()) as u64;
+
+        unsafe {
+            let data_ptr = logical_device
+                .handle
+                .map_memory(
+                    self.uniform_buffers[frame_index].buffer_memory,
+                    0,
+                    buffer_size,
+                    vk::MemoryMapFlags::empty(),
+                )
+                .expect("Failed to Map Memory")
+                as *mut UniformBufferObject;
+
+            data_ptr.copy_from_nonoverlapping(
+                uniform_buffer_objects.as_ptr(),
+                uniform_buffer_objects.len(),
+            );
+
+            logical_device
+                .handle
+                .unmap_memory(self.uniform_buffers[frame_index].buffer_memory);
+        }
+    }
 
     fn create_graphics_pipeline(
         logical_device: &LogicalDevice,
@@ -977,6 +1117,13 @@ impl RendererPipeline {
 
     fn clean_up(&mut self, logical_device: &LogicalDevice) {
         unsafe {
+            logical_device
+                .handle
+                .destroy_descriptor_pool(self.descriptor_pool, None);
+            self.uniform_buffers.drain(..).for_each(|mut buffer| {
+                buffer.clean_up(&logical_device);
+            });
+            println!("Uniform buffers");
             self.frames.drain(..).for_each(|frame| {
                 logical_device
                     .handle

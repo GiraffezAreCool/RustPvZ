@@ -1,3 +1,4 @@
+//maybe change the name of this file but idk what to
 use crate::renderer::LogicalDevice;
 use crate::renderer::PhysicalDevice;
 use anyhow;
@@ -5,6 +6,7 @@ use anyhow::Ok;
 use anyhow::Result;
 use ash::Instance;
 use ash::vk;
+use cgmath::{Deg, Matrix4, Point3, Vector3};
 use memoffset::offset_of;
 
 pub struct Shader {
@@ -375,5 +377,209 @@ impl IndexBuffer {
             logical_device.handle.free_memory(self.buffer_memory, None);
             println!("Destroyed index buffers");
         };
+    }
+}
+
+#[derive(Clone, Debug, Copy)]
+pub struct UniformBufferObject {
+    pub model: Matrix4<f32>,
+    pub view: Matrix4<f32>,
+    pub proj: Matrix4<f32>,
+}
+
+pub struct Buffer {
+    pub handle: vk::Buffer,
+    pub buffer_memory: vk::DeviceMemory,
+}
+
+impl Buffer {
+    pub fn new(
+        logical_device: &LogicalDevice,
+        instance: &Instance,
+        physical_device: &PhysicalDevice,
+        usage_flags: vk::BufferUsageFlags,
+        size: u64,
+    ) -> Result<Self> {
+        let handle = unsafe {
+            logical_device.handle.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .usage(usage_flags)
+                    .size(size), // dont like that its just grabign the triangle
+                None,
+            )?
+        };
+
+        let memory_requirements =
+            unsafe { logical_device.handle.get_buffer_memory_requirements(handle) };
+
+        let required_memory_flags: vk::MemoryPropertyFlags =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+
+        let memory_type = Self::find_memory_type(
+            memory_requirements.memory_type_bits,
+            required_memory_flags,
+            unsafe { instance.get_physical_device_memory_properties(physical_device.handle) },
+        );
+
+        let buffer_memory = unsafe {
+            logical_device.handle.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(memory_requirements.size)
+                    .memory_type_index(memory_type),
+                None,
+            )?
+        };
+
+        unsafe {
+            logical_device
+                .handle
+                .bind_buffer_memory(handle, buffer_memory, 0)?
+        };
+
+        Ok(Self {
+            handle,
+            buffer_memory,
+        })
+    }
+
+    fn find_memory_type(
+        type_filter: u32,
+        required_properties: vk::MemoryPropertyFlags,
+        mem_properties: vk::PhysicalDeviceMemoryProperties,
+    ) -> u32 {
+        for (i, memory_type) in mem_properties.memory_types.iter().enumerate() {
+            if (type_filter & (1 << i)) > 0
+                && memory_type.property_flags.contains(required_properties)
+            {
+                return i as u32;
+            }
+        }
+
+        panic!("Failed to find suitable memory type!")
+    }
+
+    pub fn clean_up(&mut self, logical_device: &LogicalDevice) {
+        unsafe {
+            logical_device.handle.destroy_buffer(self.handle, None);
+            logical_device.handle.free_memory(self.buffer_memory, None);
+            println!("Destroyed buffer");
+        };
+    }
+}
+
+pub struct DescriptorSets {
+    pub handle: Vec<vk::DescriptorSet>,
+}
+
+impl DescriptorSets {
+    pub fn new(
+        logical_device: &LogicalDevice,
+        descriptor_pool: vk::DescriptorPool,
+        descriptor_layout: vk::DescriptorSetLayout,
+        image_count: usize,
+        uniform_buffers: &Vec<Buffer>,
+    ) -> Result<Self> {
+        let mut layouts: Vec<vk::DescriptorSetLayout> = vec![];
+        for _ in 0..image_count {
+            layouts.push(descriptor_layout);
+        }
+
+        let handle = unsafe {
+            logical_device.handle.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(descriptor_pool)
+                    .set_layouts(&layouts),
+            )?
+        };
+
+        for (i, &descriptor_set) in handle.iter().enumerate() {
+            unsafe {
+                logical_device.handle.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(descriptor_set)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .buffer_info(&[vk::DescriptorBufferInfo::default()
+                            .buffer(uniform_buffers[i].handle)
+                            .offset(0)
+                            .range(std::mem::size_of::<UniformBufferObject>() as u64)])],
+                    &[],
+                )
+            };
+        }
+
+        Ok(Self { handle })
+    }
+}
+
+pub struct Camera {
+    pub transform: Matrix4<f32>,
+    pub projection: Matrix4<f32>,
+}
+
+impl Camera {
+    pub fn new(left: f32, right: f32, bottom: f32, top: f32, far: f32, near: f32) -> Result<Self> {
+        let projection = Matrix4::new(
+            2.0 / (right - left),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            2.0 / (top - bottom),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0 / (far - near),
+            0.0,
+            -(right + left) / (right - left),
+            -(top + bottom) / (right - left),
+            -near / (far - near),
+            1.0,
+        );
+
+        let transform = Matrix4::new(
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        );
+        Ok(Self {
+            transform,
+            projection,
+        })
+    }
+
+    pub fn orthographic(
+        &mut self,
+        left: f32,
+        right: f32,
+        bottom: f32,
+        top: f32,
+        far: f32,
+        near: f32,
+    ) {
+        //https://www.youtube.com/watch?v=U0_ONQQ5ZNM
+        self.projection = Matrix4::new(
+            2.0 / (right - left),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            2.0 / (top - bottom),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0 / (far - near),
+            0.0,
+            -(right + left) / (right - left),
+            -(top + bottom) / (right - left),
+            -near / (far - near),
+            1.0,
+        );
+    }
+
+    pub fn move_position(&mut self, dx: f32, dy: f32, dz: f32) {
+        self.transform = self.transform
+            * Matrix4::new(
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, dx, dy, dz, 1.0,
+            )
     }
 }
