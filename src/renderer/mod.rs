@@ -2,10 +2,10 @@
 in what order am i supposed to destroy stuff??????
 */
 mod shaders;
-use crate::renderer::shaders::Camera;
 use crate::renderer::shaders::DescriptorSets;
 use crate::renderer::shaders::IndexBuffer;
 use crate::renderer::shaders::Shader;
+use crate::renderer::shaders::TextureMapper;
 use crate::renderer::shaders::UniformBufferObject;
 use crate::renderer::shaders::Vertex;
 use crate::renderer::shaders::VertexBuffer;
@@ -20,12 +20,20 @@ use ash::vk::Buffer;
 use ash::vk::PipelineLayout;
 use cgmath::Matrix4;
 use chrono;
+use image;
+use image::DynamicImage;
+use image::GenericImageView;
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::ffi;
 use std::io;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::KeyCode::KeyA;
+use winit::keyboard::KeyCode::KeyD;
+use winit::keyboard::KeyCode::KeyS;
+use winit::keyboard::KeyCode::KeyW;
+use winit::keyboard::PhysicalKey::Code;
 use winit::raw_window_handle::HasDisplayHandle;
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::Window;
@@ -314,6 +322,7 @@ impl Engine {
         window_id: WindowId,
         event: WindowEvent,
         instant: std::time::Instant,
+        camera: &mut Camera,
     ) {
         match event {
             WindowEvent::CloseRequested => {
@@ -330,6 +339,7 @@ impl Engine {
                         &self.renderer.logical_device,
                         &self.windows[&window_id],
                         instant.elapsed().as_secs_f32(),
+                        camera,
                     )
                     .unwrap();
             }
@@ -460,14 +470,13 @@ impl RendererSwapchain {
 
         let mut image_views: Vec<vk::ImageView> = Vec::with_capacity(images.len());
 
+        let subresource_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .base_mip_level(0)
+            .level_count(1)
+            .base_array_layer(0)
+            .layer_count(1);
         for image in images {
-            let subresource_range = vk::ImageSubresourceRange::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .base_mip_level(0)
-                .level_count(1)
-                .base_array_layer(0)
-                .layer_count(1);
-
             let image_view_info = vk::ImageViewCreateInfo::default()
                 .image(image)
                 .view_type(vk::ImageViewType::TYPE_2D)
@@ -568,6 +577,7 @@ impl RendererSwapchain {
     }
 
     fn clean_up(&mut self, logical_device: &LogicalDevice) {
+        println!("Destroyed sampler");
         for image_view in &self.image_views {
             unsafe { logical_device.handle.destroy_image_view(*image_view, None) };
         }
@@ -587,8 +597,8 @@ impl RendererSwapchain {
 //    }
 //}
 
-struct Frame {
-    command_buffer: vk::CommandBuffer,
+pub struct Frame {
+    pub command_buffer: vk::CommandBuffer,
     image_available_semaphore: vk::Semaphore,
     render_finished_semaphore: vk::Semaphore,
     fence: vk::Fence,
@@ -606,7 +616,7 @@ struct RendererPipeline {
     uniform_buffers: Vec<shaders::Buffer>,
     descriptor_pool: vk::DescriptorPool,
     descriptor_sets: DescriptorSets,
-    camera: Camera,
+    texture_mapper: TextureMapper,
 }
 
 impl RendererPipeline {
@@ -645,6 +655,11 @@ impl RendererPipeline {
                         .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                         .descriptor_count(1)
                         .stage_flags(vk::ShaderStageFlags::VERTEX),
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(1)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::FRAGMENT),
                 ]),
                 None,
             )?
@@ -724,6 +739,7 @@ impl RendererPipeline {
                 instance,
                 physical_device,
                 vk::BufferUsageFlags::UNIFORM_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
                 uniform_buffer_size as u64,
             )?);
         }
@@ -732,12 +748,20 @@ impl RendererPipeline {
             logical_device.handle.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .max_sets(swapchain.image_count)
-                    .pool_sizes(&[vk::DescriptorPoolSize::default()
-                        .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                        .descriptor_count(swapchain.image_count)]),
+                    .pool_sizes(&[
+                        vk::DescriptorPoolSize::default()
+                            .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                            .descriptor_count(swapchain.image_count),
+                        vk::DescriptorPoolSize::default()
+                            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .descriptor_count(swapchain.image_count),
+                    ]),
                 None,
             )?
         };
+
+        let mut texture_mapper = TextureMapper::new(logical_device)?;
+        texture_mapper.add_image(instance, logical_device, physical_device);
 
         let descriptor_sets = shaders::DescriptorSets::new(
             &logical_device,
@@ -745,6 +769,8 @@ impl RendererPipeline {
             descriptor_layout,
             swapchain.image_count as usize,
             &uniform_buffers,
+            texture_mapper.image_views[0],
+            texture_mapper.sampler,
         )?;
 
         unsafe {
@@ -753,8 +779,6 @@ impl RendererPipeline {
                 .destroy_descriptor_set_layout(descriptor_layout, None)
         };
         println!("Destroyed descriptor layout");
-
-        let camera = Camera::new(-1.0, 1.0, -1.0, 1.0, 100.0, 0.1)?;
 
         Ok(Self {
             pipeline_layout,
@@ -768,7 +792,7 @@ impl RendererPipeline {
             uniform_buffers,
             descriptor_pool,
             descriptor_sets,
-            camera,
+            texture_mapper,
         })
     }
 
@@ -782,12 +806,13 @@ impl RendererPipeline {
         logical_device: &LogicalDevice,
         window: &RendererWindow,
         elapsed_time: f32,
+        camera: &mut Camera,
     ) -> Result<()> {
         //println!("Rendering...");
         //println!("{}", self.frame_index);
         self.increment_frame_index();
         let frame = &self.frames[self.frame_index];
-        self.camera.orthographic(
+        camera.orthographic(
             -(self.swapchain.extent.width as f32) / (self.swapchain.extent.height as f32),
             (self.swapchain.extent.width as f32) / (self.swapchain.extent.height as f32),
             -1.0,
@@ -817,7 +842,12 @@ impl RendererPipeline {
                 self.swapchain.resize(logical_device, window).unwrap();
             }
 
-            self.update_uniform_buffer(&logical_device, self.frame_index, elapsed_time);
+            self.update_uniform_buffer(
+                &logical_device,
+                self.frame_index,
+                elapsed_time,
+                camera.clone(),
+            )?;
 
             logical_device
                 .handle
@@ -992,13 +1022,16 @@ impl RendererPipeline {
         logical_device: &LogicalDevice,
         frame_index: usize,
         elapsed_time: f32,
-    ) {
+        camera: Camera,
+    ) -> Result<()> {
         let uniform_buffer_objects = [UniformBufferObject {
             model: Matrix4::new(
                 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
-            ),
-            view: self.camera.transform,
-            proj: self.camera.projection,
+            ) * transform_2d(elapsed_time.sin() / 2.0, elapsed_time.cos() / 2.0)?
+                * rotate_2d(elapsed_time)?
+                * scale_2d(elapsed_time.sin())?,
+            view: camera.transform,
+            proj: camera.projection,
         }];
 
         let buffer_size =
@@ -1025,6 +1058,7 @@ impl RendererPipeline {
                 .handle
                 .unmap_memory(self.uniform_buffers[frame_index].buffer_memory);
         }
+        Ok(())
     }
 
     fn create_graphics_pipeline(
@@ -1117,13 +1151,15 @@ impl RendererPipeline {
 
     fn clean_up(&mut self, logical_device: &LogicalDevice) {
         unsafe {
+            self.texture_mapper.clean_up(logical_device);
             logical_device
                 .handle
                 .destroy_descriptor_pool(self.descriptor_pool, None);
+            println!("Destroyed descriptor pool");
             self.uniform_buffers.drain(..).for_each(|mut buffer| {
                 buffer.clean_up(&logical_device);
             });
-            println!("Uniform buffers");
+            println!("Destroyed Uniform buffers");
             self.frames.drain(..).for_each(|frame| {
                 logical_device
                     .handle
@@ -1152,4 +1188,111 @@ impl RendererPipeline {
         self.vertex_buffer.clean_up(logical_device);
         self.swapchain.clean_up(logical_device);
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct Camera {
+    pub transform: Matrix4<f32>,
+    pub projection: Matrix4<f32>,
+}
+
+impl Camera {
+    pub fn new(left: f32, right: f32, bottom: f32, top: f32, far: f32, near: f32) -> Result<Self> {
+        let projection = Matrix4::new(
+            2.0 / (right - left),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            2.0 / (top - bottom),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0 / (far - near),
+            0.0,
+            -(right + left) / (right - left),
+            -(top + bottom) / (right - left),
+            -near / (far - near),
+            1.0,
+        );
+
+        let transform = Matrix4::new(
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        );
+        Ok(Self {
+            transform,
+            projection,
+        })
+    }
+
+    pub fn orthographic(
+        &mut self,
+        left: f32,
+        right: f32,
+        bottom: f32,
+        top: f32,
+        far: f32,
+        near: f32,
+    ) {
+        //https://www.youtube.com/watch?v=U0_ONQQ5ZNM
+        self.projection = Matrix4::new(
+            2.0 / (right - left),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            2.0 / (top - bottom),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0 / (far - near),
+            0.0,
+            -(right + left) / (right - left),
+            -(top + bottom) / (right - left),
+            -near / (far - near),
+            1.0,
+        );
+    }
+
+    pub fn move_position(&mut self, dx: f32, dy: f32, dz: f32) {
+        self.transform = self.transform
+            * Matrix4::new(
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, dx, dy, dz, 1.0,
+            )
+    }
+}
+
+fn rotate_2d(theta: f32) -> Result<Matrix4<f32>> {
+    Ok(Matrix4::new(
+        theta.cos(),
+        theta.sin(),
+        0.0,
+        0.0,
+        -theta.sin(),
+        theta.cos(),
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ))
+}
+
+fn transform_2d(dx: f32, dy: f32) -> Result<Matrix4<f32>> {
+    Ok(Matrix4::new(
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, dx, dy, 0.0, 1.0,
+    ))
+}
+
+fn scale_2d(scale: f32) -> Result<Matrix4<f32>> {
+    Ok(Matrix4::new(
+        scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ))
 }

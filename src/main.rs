@@ -19,6 +19,7 @@ use winit::application::ApplicationHandler;
 struct App {
     engine: Option<Engine>,
     instant: std::time::Instant,
+    camera: renderer::Camera,
 }
 
 impl ApplicationHandler for App {
@@ -34,7 +35,7 @@ impl ApplicationHandler for App {
     ) {
         //println!("{:?}", event);
         if let Some(engine) = self.engine.as_mut() {
-            engine.window_event(event_loop, window_id, event, self.instant);
+            engine.window_event(event_loop, window_id, event, self.instant, &mut self.camera);
         }
     }
 
@@ -46,9 +47,12 @@ impl ApplicationHandler for App {
 }
 
 fn main() {
+    let camera = renderer::Camera::new(-1.0, 1.0, -1.0, 1.0, 100.0, 0.1).unwrap();
+
     let mut app = App {
         engine: None,
         instant: std::time::Instant::now(),
+        camera,
     };
 
     let event_loop = winit::event_loop::EventLoop::new().unwrap();
