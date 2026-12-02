@@ -74,7 +74,7 @@ const VERTICES_DATA: [Vertex; 4] = [
 ];
 const INDICES_DATA: [u32; 6] = [0, 1, 2, 2, 3, 0];
 
-const IMAGE_PATH: &str = "src/textures/peashootertest2.jpeg";
+const IMAGE_PATH: &str = "res/textures/peashootertest2.jpeg";
 
 pub struct Vertex {
     position: [f32; 2],

@@ -633,14 +633,14 @@ impl RendererPipeline {
         let index_buffer = IndexBuffer::new(logical_device, instance, physical_device)?;
 
         //glslc ./src/shaders/shader.vert -o ./src/shaders/vert.spv
-        let mut vertex_code = io::Cursor::new(std::fs::read("src/shaders/vert.spv")?);
+        let mut vertex_code = io::Cursor::new(std::fs::read("res/shaders/vert.spv")?);
         let mut vert_shader = Shader::new(
             &logical_device,
             &*(ash::util::read_spv(&mut vertex_code)?),
             vk::ShaderStageFlags::default(),
         )?;
 
-        let mut frag_code = io::Cursor::new(std::fs::read("src/shaders/frag.spv")?);
+        let mut frag_code = io::Cursor::new(std::fs::read("res/shaders/frag.spv")?);
         let mut frag_shader = Shader::new(
             &logical_device,
             &*(ash::util::read_spv(&mut frag_code)?),
