@@ -47,7 +47,7 @@ struct PhysicalDevice {
     properties: vk::PhysicalDeviceProperties,
 }
 
-struct LogicalDevice {
+pub struct LogicalDevice {
     handle: ash::Device,
     graphics_queue: vk::Queue,
     graphics_queue_idx: u32,
@@ -604,7 +604,7 @@ pub struct Frame {
     fence: vk::Fence,
 }
 
-struct RendererPipeline {
+pub struct RendererPipeline {
     pipeline: vk::Pipeline,
     pipeline_layout: PipelineLayout,
     swapchain: RendererSwapchain,
@@ -632,7 +632,7 @@ impl RendererPipeline {
         let vertex_buffer = VertexBuffer::new(logical_device, instance, physical_device)?;
         let index_buffer = IndexBuffer::new(logical_device, instance, physical_device)?;
 
-        //glslc ./src/shaders/shader.vert -o ./src/shaders/vert.spv
+        //glslc ./res/shaders/shader.vert -o ./res/shaders/vert.spv
         let mut vertex_code = io::Cursor::new(std::fs::read("res/shaders/vert.spv")?);
         let mut vert_shader = Shader::new(
             &logical_device,
@@ -761,7 +761,7 @@ impl RendererPipeline {
         };
 
         let mut texture_mapper = TextureMapper::new(logical_device)?;
-        texture_mapper.add_image(instance, logical_device, physical_device);
+        texture_mapper.add_image(instance, logical_device, physical_device, command_pool)?;
 
         let descriptor_sets = shaders::DescriptorSets::new(
             &logical_device,
@@ -1027,9 +1027,7 @@ impl RendererPipeline {
         let uniform_buffer_objects = [UniformBufferObject {
             model: Matrix4::new(
                 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
-            ) * transform_2d(elapsed_time.sin() / 2.0, elapsed_time.cos() / 2.0)?
-                * rotate_2d(elapsed_time)?
-                * scale_2d(elapsed_time.sin())?,
+            ),
             view: camera.transform,
             proj: camera.projection,
         }];
@@ -1147,6 +1145,49 @@ impl RendererPipeline {
         };
 
         Ok(graphics_pipeline)
+    }
+
+    pub fn single_command(
+        logical_device: &LogicalDevice,
+        command_pool: vk::CommandPool,
+    ) -> Result<vk::CommandBuffer> {
+        let command_buffer = unsafe {
+            logical_device.handle.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_buffer_count(1)
+                    .command_pool(command_pool),
+            )?[0]
+        };
+
+        unsafe {
+            logical_device.handle.begin_command_buffer(
+                command_buffer,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+        }
+
+        Ok(command_buffer)
+    }
+
+    pub fn end_single_command(
+        logical_device: &LogicalDevice,
+        command_buffer: vk::CommandBuffer,
+    ) -> Result<()> {
+        unsafe {
+            logical_device.handle.end_command_buffer(command_buffer)?;
+
+            logical_device.handle.queue_submit(
+                logical_device.graphics_queue,
+                &[vk::SubmitInfo::default().command_buffers(&[command_buffer])],
+                vk::Fence::null(),
+            )?;
+
+            logical_device
+                .handle
+                .queue_wait_idle(logical_device.graphics_queue)?;
+        }
+        Ok(())
     }
 
     fn clean_up(&mut self, logical_device: &LogicalDevice) {

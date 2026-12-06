@@ -2,6 +2,7 @@
 use crate::renderer::Frame;
 use crate::renderer::LogicalDevice;
 use crate::renderer::PhysicalDevice;
+use crate::renderer::RendererPipeline;
 use crate::renderer::shaders;
 use anyhow;
 use anyhow::Ok;
@@ -571,19 +572,13 @@ impl TextureImage {
     ) -> Result<Self> {
         println!("Making TextureImage");
         let mut image = image::open(path)?;
-        image = image.flipv();
+        image = image.fliph();
         let width = image.width();
         let height = image.height();
+
         let image_size = (std::mem::size_of::<u8>() as u32 * width * height * 4) as vk::DeviceSize;
-        let image_data = match image {
-            image::DynamicImage::ImageLuma8(_) | image::DynamicImage::ImageRgb8(_) => {
-                image.to_rgba8().into_raw()
-            }
-            image::DynamicImage::ImageLumaA8(_) | image::DynamicImage::ImageRgba8(_) => {
-                image.to_rgb8().into_raw() //no idea what i am doing here 
-            }
-            _ => panic!("No matching image"),
-        };
+
+        let image_data = image.into_rgba8().into_raw();
 
         let staging_buffer = shaders::Buffer::new(
             &logical_device,
@@ -629,7 +624,7 @@ impl TextureImage {
                     .flags(vk::ImageCreateFlags::empty())
                     .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
                     .initial_layout(vk::ImageLayout::UNDEFINED)
-                    .format(vk::Format::B8G8R8A8_SRGB)
+                    .format(vk::Format::R8G8B8A8_SRGB)
                     .queue_family_indices(&[logical_device.graphics_queue_idx]),
                 None,
             )?
@@ -675,12 +670,12 @@ impl TextureImage {
     pub fn copy_buffer_to_image(
         &self,
         logical_device: &LogicalDevice,
-        frame: Frame,
         image_subresource: vk::ImageSubresourceLayers,
+        command_buffer: vk::CommandBuffer,
     ) {
         unsafe {
             logical_device.handle.cmd_copy_buffer_to_image(
-                frame.command_buffer,
+                command_buffer,
                 self.buffer.handle,
                 self.image_texture,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -689,7 +684,8 @@ impl TextureImage {
                     .image_extent(
                         vk::Extent3D::default()
                             .width(self.width)
-                            .height(self.height),
+                            .height(self.height)
+                            .depth(1),
                     )],
             )
         };
@@ -729,15 +725,29 @@ pub struct TextureMapper {
     pub images: Vec<TextureImage>,
     pub sampler: vk::Sampler,
     pub image_views: Vec<vk::ImageView>, // no idea if i need one for each image
+                                         // maybe make hashmap idk
 }
 
 impl TextureMapper {
     pub fn new(logical_device: &LogicalDevice) -> Result<Self> {
         println!("Making Texture Mapper");
         let sampler = unsafe {
-            logical_device
-                .handle
-                .create_sampler(&vk::SamplerCreateInfo::default(), None)?
+            logical_device.handle.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .address_mode_u(vk::SamplerAddressMode::REPEAT)
+                    .address_mode_v(vk::SamplerAddressMode::REPEAT)
+                    .address_mode_w(vk::SamplerAddressMode::REPEAT)
+                    .unnormalized_coordinates(false)
+                    .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+                    .mip_lod_bias(0.0)
+                    .min_lod(0.0)
+                    .max_lod(0.0)
+                    .compare_enable(false)
+                    .compare_op(vk::CompareOp::ALWAYS),
+                None,
+            )?
         };
 
         Ok(Self {
@@ -752,8 +762,9 @@ impl TextureMapper {
         instance: &ash::Instance,
         logical_device: &LogicalDevice,
         physical_device: &PhysicalDevice,
-    ) {
-        let format = vk::Format::B8G8R8A8_SRGB;
+        command_pool: vk::CommandPool,
+    ) -> Result<()> {
+        let format = vk::Format::R8G8B8A8_SRGB;
 
         let subresource_range = vk::ImageSubresourceRange::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -768,8 +779,63 @@ impl TextureMapper {
             physical_device,
             IMAGE_PATH,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        )
-        .unwrap();
+        )?;
+
+        let command_buffer = RendererPipeline::single_command(logical_device, command_pool)?;
+
+        unsafe {
+            logical_device.handle.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::default(),
+                &[],
+                &[],
+                &[vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image.image_texture)
+                    .subresource_range(subresource_range)],
+            );
+            RendererPipeline::end_single_command(logical_device, command_buffer)?;
+            let command_buffer2 = RendererPipeline::single_command(logical_device, command_pool)?;
+
+            image.copy_buffer_to_image(
+                logical_device,
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .mip_level(0)
+                    .base_array_layer(0)
+                    .layer_count(1),
+                command_buffer2,
+            );
+
+            RendererPipeline::end_single_command(logical_device, command_buffer2)?;
+            let command_buffer3 = RendererPipeline::single_command(logical_device, command_pool)?;
+
+            logical_device.handle.cmd_pipeline_barrier(
+                command_buffer3,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::default(),
+                &[],
+                &[],
+                &[vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image.image_texture)
+                    .subresource_range(subresource_range)],
+            );
+            RendererPipeline::end_single_command(logical_device, command_buffer3)?;
+        };
 
         let texture_image_view = unsafe {
             logical_device.handle.create_image_view(
@@ -779,11 +845,13 @@ impl TextureMapper {
                     .image(image.image_texture)
                     .subresource_range(subresource_range),
                 None,
-            )
-        }
-        .unwrap();
+            )?
+        };
+
         self.images.push(image);
         self.image_views.push(texture_image_view);
+
+        Ok(())
     }
 
     pub fn clean_up(&mut self, logical_device: &LogicalDevice) {
